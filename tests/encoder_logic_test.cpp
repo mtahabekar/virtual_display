@@ -2,6 +2,8 @@
 #include "encoder/annexb.h"
 #include "capture/latest.h"
 #include "capture/layout.h"
+#include "capture/reuse.h"
+#include "watchdog.h"
 #include <iostream>
 #include <tuple>
 #include <unistd.h>
@@ -60,6 +62,30 @@ int main() {
             catch (const std::runtime_error &) { rejected = true; }
             require(rejected);
         }
+        // VAAPI surfaces are allocated read-only, yet must return to the pool.
+        std::shared_ptr<AVFrame> surface(av_frame_alloc(), [](AVFrame *f) { av_frame_free(&f); });
+        surface->buf[0] = av_buffer_create(static_cast<uint8_t *>(av_malloc(1)), 1, nullptr, nullptr, AV_BUFFER_FLAG_READONLY);
+        require(surface->buf[0] && !av_buffer_is_writable(surface->buf[0]));
+        auto pooled = std::make_shared<quest::Frame>();
+        require(quest::reusable(pooled));
+        pooled->hardware = surface;
+        require(quest::reusable(pooled));
+        auto *encoderReference = av_buffer_ref(surface->buf[0]);
+        require(!quest::reusable(pooled));
+        av_buffer_unref(&encoderReference);
+        require(quest::reusable(pooled));
+        const quest::Sample queued = pooled;
+        require(!quest::reusable(pooled));
+        quest::Watchdog watchdog;
+        const auto now = quest::Watchdog::Clock::now();
+        require(!watchdog.expired(now));
+        watchdog.expect(std::chrono::seconds(1), now);
+        require(!watchdog.expired(now + std::chrono::milliseconds(999)));
+        require(watchdog.expired(now + std::chrono::milliseconds(1001)));
+        watchdog.expect(std::chrono::seconds(5), now);
+        require(!watchdog.expired(now + std::chrono::seconds(2)));
+        watchdog.finish();
+        require(!watchdog.expired(now + std::chrono::hours(1)));
         fs::remove_all(root); return 0;
     } catch (const std::exception &e) { fs::remove_all(root); std::cerr << e.what() << '\n'; return 1; }
 }

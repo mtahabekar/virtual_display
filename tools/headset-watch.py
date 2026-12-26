@@ -4,6 +4,7 @@
 Attach: reapply the ADB reverse tunnel, start quest-displays.service, launch the Quest client.
 Detach (absent for UNPLUG_GRACE seconds): stop quest-displays.service, which removes the
 virtual monitors; the streaming service's stop hook restores the laptop display first.
+While attached: follow port changes in the config, and restart a service that systemd gave up on.
 """
 import json
 import os
@@ -16,6 +17,10 @@ CONFIG = Path.home() / ".config/quest-displays/config.json"
 PACKAGE = "com.example.questlinuxvirtualdesktop"
 MONITOR_COUNT = 2  # keep in sync with host/monitors.h
 UNPLUG_GRACE = 3.0
+CLIENT_PORT = 27183  # fixed in the Quest client; "port" in the config is the host side
+SERVICES = ("quest-displays.service", "quest-streams.service")
+HEALTH_INTERVAL = 15.0
+RECOVERY_DELAY, MAX_RECOVERY_DELAY = 30.0, 300.0
 
 
 def log(message):
@@ -28,6 +33,15 @@ def run(*args, timeout=60):
         return result.returncode, (result.stdout + result.stderr).strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
+
+
+def load_config():
+    """Return the config, or None while it is missing, invalid or half written."""
+    try:
+        config = json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        return None
+    return config if isinstance(config, dict) else None
 
 
 def quest_serials(listing):
@@ -44,7 +58,7 @@ class HeadsetWatch:
     """Reconcile the latest complete ADB listing, including during quiet periods."""
 
     def __init__(self, config, displays_running):
-        self.port = config.get("port", 27183)
+        self.port = CLIENT_PORT
         self.launch = config.get("launch_app_on_connect", True) is True
         self.displays_running = displays_running
         self.serial = None
@@ -52,6 +66,16 @@ class HeadsetWatch:
         self.retry_after = 0
         self.tunnel_ready = False
         self.launch_pending = False
+        self.health_after = 0
+        self.recover_after = 0
+        self.recovery_delay = RECOVERY_DELAY
+        self.configure(config)
+
+    def configure(self, config):
+        port = config.get("port", CLIENT_PORT)
+        if type(port) is int and 1 <= port <= 65535 and port != self.port:
+            self.port = port
+            self.tunnel_ready = False
 
     def observe(self, present):
         if not present:
@@ -90,18 +114,55 @@ class HeadsetWatch:
         if not self.serial:
             return
         if not self.tunnel_ready:
-            port = f"tcp:{self.port}"
-            if not self.command("reverse", "adb", "-s", self.serial, "reverse", port, port, timeout=5):
+            if not self.command("reverse", "adb", "-s", self.serial, "reverse",
+                                f"tcp:{CLIENT_PORT}", f"tcp:{self.port}", timeout=5):
                 return
             self.tunnel_ready = True
         if not self.displays_running:
-            if not self.command("start displays", "systemctl", "--user", "start", "quest-displays.service"):
+            if not self.start("quest-displays.service"):
                 return
             self.displays_running = True
+            self.health_after = now + HEALTH_INTERVAL
         if self.launch_pending:
             self.launch_pending = not self.command(
                 "launch client", "adb", "-s", self.serial, "shell", "am", "start", "-S", "-n",
                 f"{PACKAGE}/.ImmersiveActivity", "--ei", "streams", str(MONITOR_COUNT), timeout=10)
+        self.check_health(now)
+
+    def start(self, unit):
+        # Earlier failures must not leave the unit blocked by its start limit.
+        run("systemctl", "--user", "reset-failed", *SERVICES, timeout=10)
+        return self.command(f"start {unit}", "systemctl", "--user", "start", unit)
+
+    def check_health(self, now):
+        if now < self.health_after:
+            return
+        self.health_after = now + HEALTH_INTERVAL
+        config = load_config()
+        if config is not None:
+            self.configure(config)
+        _, output = run("systemctl", "--user", "is-active", *SERVICES, timeout=5)
+        states = output.splitlines()
+        if len(states) != len(SERVICES):
+            return
+        displays, streams = states
+        if displays == streams == "active":
+            self.recovery_delay = RECOVERY_DELAY
+            return
+        # "failed" means systemd has exhausted its own retries. A unit that was
+        # stopped on purpose is "inactive": leave it, and its dependants, alone.
+        if displays == "failed":
+            unit = "quest-displays.service"  # also pulls in streaming
+        elif displays == "active" and streams == "failed":
+            unit = "quest-streams.service"
+        else:
+            return
+        if now < self.recover_after:
+            return
+        self.recover_after = now + self.recovery_delay
+        self.recovery_delay = min(self.recovery_delay * 2, MAX_RECOVERY_DELAY)
+        log(f"{unit} failed; restarting it")
+        self.start(unit)
 
 
 def track(watch, tracker):
@@ -132,12 +193,8 @@ def track(watch, tracker):
 
 
 def main():
-    try:
-        config = json.loads(CONFIG.read_text())
-    except (OSError, ValueError):
-        config = {}
     code, _ = run("systemctl", "--user", "is-active", "--quiet", "quest-displays.service")
-    watch = HeadsetWatch(config, code == 0)
+    watch = HeadsetWatch(load_config() or {}, code == 0)
     while True:
         with subprocess.Popen(["adb", "track-devices", "-l"], stdout=subprocess.PIPE) as tracker:
             try:

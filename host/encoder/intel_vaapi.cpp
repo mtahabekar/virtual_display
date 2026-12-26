@@ -14,13 +14,21 @@ extern "C" {
 namespace quest {
 namespace {
 void check(int r, const char *name) { if (r < 0) throw std::runtime_error(std::string(name) + ": " + std::to_string(r)); }
-void vaCheck(VAStatus r, const char *name) { if (r != VA_STATUS_SUCCESS) throw std::runtime_error(std::string(name) + ": " + vaErrorStr(r)); }
+void vaCheck(VAStatus r, const char *name) {
+    if (r == VA_STATUS_SUCCESS) return;
+    // libva 2.20 has no description for its own timeout status.
+    throw std::runtime_error(std::string(name) + ": " + (r == VA_STATUS_ERROR_TIMEDOUT ? "timed out" : vaErrorStr(r)));
+}
 std::shared_ptr<AVFrame> frame() {
     auto f = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame *p) { av_frame_free(&p); });
     if (!f) throw std::bad_alloc();
     return f;
 }
 VASurfaceID surface(const AVFrame *f) { return VASurfaceID(uintptr_t(f->data[3])); }
+// Conversion takes about 2 ms at 2560x1440 on an idle Arrow Lake GPU and well
+// over 8 ms when other work competes for it. Waiting only delays this stream,
+// so accept a late frame; past this limit the GPU is stuck, not busy.
+constexpr uint64_t CaptureWaitNs = 100000000;
 }
 struct IntelVaapi::Impl {
     AVBufferRef *device = nullptr, *nv12 = nullptr, *rgb = nullptr;
@@ -70,8 +78,8 @@ struct IntelVaapi::Impl {
         const auto ended = vaEndPicture(display, context);
         vaCheck(rendered, "Intel VPP conversion"); vaCheck(ended, "End Intel VPP");
         // Capture waits only for the GPU-local conversion, never H.264 encoding.
-        // Timeout quarantines the input/output; shutdown settles them off RT.
-        vaCheck(vaSyncSurface2(display, pending, timeout), "Intel VPP completion (use capture_memory=cpu if DMA-BUF times out)");
+        // Normal contention finishes within the limit. Timeout quarantines the input/output; shutdown settles them off RT.
+        vaCheck(vaSyncSurface2(display, pending, timeout), "Intel VPP completion");
         pending = VA_INVALID_SURFACE;
     }
 };
@@ -142,7 +150,7 @@ void IntelVaapi::import(spa_buffer *buffer, uint64_t modifier, bool alpha) {
 }
 void IntelVaapi::convert(spa_buffer *buffer, AVFrame *output) {
     auto &s = *impl; std::lock_guard<std::mutex> lock(s.mutex);
-    s.process(s.imports.at(buffer).surface, output, 2000000); // at most 2 ms explicit GPU wait on capture thread
+    s.process(s.imports.at(buffer).surface, output, CaptureWaitNs);
 }
 void IntelVaapi::settle() {
     auto &s = *impl; std::lock_guard<std::mutex> lock(s.mutex);

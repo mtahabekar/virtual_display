@@ -29,4 +29,4 @@ The server has a bounded queue (12 packets and 16 MiB, plus at most one 8 MiB pa
 
 The Android client demultiplexes by stream ID, configures one MediaCodec H.264 decoder per stream (launch it with `--ei streams 2`) from the parameter sets, and submits each complete access unit with its timestamp to the corresponding decoder. Historical development testing used three simultaneous Qualcomm hardware decoders on September 12, 2026; see [quest-e2e-report.md](quest-e2e-report.md). The current product accepts only IDs 0 and 1.
 
-For USB, use `adb -s DEVICE_SERIAL reverse tcp:27183 tcp:27183`. The Android client connects to device `127.0.0.1:27183`; ADB carries it to the Linux loopback listener. Reapply the mapping after reconnecting the USB device. This is ordinary app networking over ADB, not Quest Link.
+For USB, use `adb -s DEVICE_SERIAL reverse tcp:27183 tcp:HOST_PORT`, where `HOST_PORT` is the configured `port` (27183 by default). The Android client connects to device `127.0.0.1:27183`; ADB carries it to the Linux loopback listener. Reapply the mapping after reconnecting the USB device. This is ordinary app networking over ADB, not Quest Link.

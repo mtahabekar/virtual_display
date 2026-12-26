@@ -8,9 +8,13 @@ The host supports Intel VAAPI H.264 encoding and retains NVIDIA NVENC for explic
 
 `quest-headset.service` is enabled for Plasma login. It uses `adb track-devices` to detect the Quest, recreate `adb reverse tcp:27183 tcp:27183`, start `quest-displays.service`, and launch the client with two streams. A brief USB disappearance or ADB tracker restart retains the displays and refreshes the tunnel on return. After three seconds of reported absence, the watcher stops the displays and streaming. Failed commands retry after five seconds, even without another USB event.
 
+While the headset is attached, the watcher checks both services every 15 seconds. If systemd has given up on one (`failed`), it clears the failure and restarts it, waiting 30 seconds and then up to five minutes between attempts. A service you stop yourself is left alone.
+
 **Do not enable quest-displays permanently at login.** The display service owns the virtual outputs and starts `quest-streams.service`. The stream launcher waits for verified state before starting capture/encoding.
 
 Headset mode waits for the host to send a complete keyframe for every selected stream and for the connection to stay up another 1.5 seconds before disabling physical outputs. This checks sender progress only. The protocol has no decoder acknowledgement. The host restores saved physical outputs after four seconds without a ready client, on normal streaming exit, and through both services' `ExecStopPost` hooks. The layout helper verifies which outputs are enabled and retains unresolved names for the next recovery attempt. An unplugged monitor does not block restoring the laptop.
+
+If a capture/encode worker stops responding for ten seconds (30 during startup), for example inside a hung GPU driver, `quest-streams` restores the physical outputs and exits so that systemd starts a fresh process.
 
 ```bash
 systemctl --user status quest-headset quest-displays quest-streams
@@ -80,6 +84,7 @@ Edit `~/.config/quest-displays/config.json` while retaining other existing keys:
 - `intel-qsv`: recognized but not implemented; fails with instructions to use VAAPI. There is no silent substitution.
 - `capture_memory`: `auto` prefers Intel DMA-BUF and allows CPU negotiation/retry; `cpu` forces system memory; `dmabuf` requires DMA-BUF and fails if unavailable.
 - Empty `intel_render_node` discovers an Intel PCI/render node. An explicit path must resolve to an Intel device. Device numbers are never assumed.
+- `port` is the host side only. The Quest client always connects to device port 27183, and the watcher maps that to the configured port. It picks up a changed port within 15 seconds.
 - GOP and VBV values are bounded; both encoders use H.264, no B-frames and bounded VBR. VAAPI has one-frame async depth; NVENC retains p1/ULL/no lookahead.
 
 Restart only streaming to apply a config change: `systemctl --user restart quest-streams`. This can briefly restore physical outputs through the existing safety hook.
@@ -109,6 +114,8 @@ cat "$XDG_RUNTIME_DIR/quest-displays/state.json"
 KWin adds the `Virtual-` prefix. Both outputs must stay enabled at their fixed mode; desktop scale and arrangement are configurable. Capture resolves live PipeWire object serials and verifies their KWin output names; runtime node IDs are never hardcoded. The hidden screencast cursor mode avoids drawing KWin's software pointer twice.
 
 ## Capture, encoding and transport
+
+**DMA-BUF capture is needed to approach 60 FPS.** KWin 5.27 waits a full 16.7 ms after it finishes sending one frame before it starts the next, so any time spent copying a frame to system memory lowers the frame rate. CPU capture, which NVENC always uses, tops out near 38 FPS on the development laptop. See [frame rate limit](docs/intel-host.md#frame-rate-limit).
 
 CPU path: PipeWire BGRx/BGRA → one owned CPU frame copy → Intel upload/VPP or NVENC upload. The encoder no longer copies into a second application-owned CPU frame. DMA-BUF path: packed RGB buffer → Intel VAAPI import → GPU VPP conversion into owned NV12 → H.264. Actual received memory type, pixel format, planes, stride, fourcc and modifier are logged at startup.
 

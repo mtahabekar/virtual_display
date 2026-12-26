@@ -1,6 +1,7 @@
 #include "capture.h"
 #include "latest.h"
 #include "layout.h"
+#include "reuse.h"
 #include <pipewire/pipewire.h>
 #include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
@@ -28,6 +29,11 @@ namespace {
 constexpr int Width = 2560, Height = 1440;
 // Queue (2) + frame being encoded + last frame kept for static repeats, plus one spare.
 constexpr int PoolSize = 5;
+// The VAAPI encoder also keeps recent input surfaces while they are referenced.
+constexpr int HardwarePoolSize = 8;
+// How long buffers from a superseded negotiation may keep arriving at startup.
+constexpr std::chrono::nanoseconds NegotiationGrace = std::chrono::milliseconds(500);
+int64_t monotonicNs() { return std::chrono::nanoseconds(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 std::once_flag pipewireInit;
 }
 
@@ -97,6 +103,9 @@ struct CaptureSession::Impl {
     std::atomic<bool> logged{false};
     std::atomic<bool> receivedDma{false};
     uint64_t modifier = 0;
+    // The producer has yet to pick one of the offered modifiers.
+    std::atomic<bool> provisional{false};
+    std::atomic<int64_t> mismatchSince{0}; // 0 unless the wrong memory type is arriving
     pw_thread_loop *loop = nullptr;
     pw_context *context = nullptr;
     pw_core *core = nullptr;
@@ -149,7 +158,8 @@ struct CaptureSession::Impl {
             self.fail("Unexpected capture format (requires 2560x1440 BGRx)");
             return;
         }
-        const bool dma = self.converter && spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier);
+        const auto *modifierProp = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier);
+        const bool dma = self.converter && modifierProp;
         if (self.requireDma && !dma) {
             self.fail("Producer negotiated CPU memory despite required DMA-BUF (stop other consumers before retrying)");
             self.stopping = true;
@@ -162,6 +172,7 @@ struct CaptureSession::Impl {
             return;
         }
         if (self.logged) return; // unchanged format; do not mutate an active frame pool
+        self.provisional = dma && (modifierProp->flags & SPA_POD_PROP_FLAG_DONT_FIXATE);
         self.dma = dma;
         self.modifier = info.modifier;
         self.alpha = info.format == SPA_VIDEO_FORMAT_BGRA;
@@ -220,7 +231,15 @@ struct CaptureSession::Impl {
         if (!buffer->n_datas) { ++drops; return; }
         const spa_data &d = buffer->datas[0];
         if (!d.chunk || (d.chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) { ++drops; return; }
-        if (dma && d.type != SPA_DATA_DmaBuf) throw std::runtime_error("Negotiated DMA-BUF but received another memory type");
+        if (dma && (provisional || d.type != SPA_DATA_DmaBuf)) {
+            // KWin settles DMA-BUF in two rounds. Buffers allocated for the
+            // first one can still arrive: skip them. next() reports an error
+            // if they are never replaced, even when no further frame arrives.
+            if (!mismatchSince) mismatchSince = monotonicNs();
+            ++drops;
+            return;
+        }
+        mismatchSince = 0;
         if (!dma && (!d.data || !d.chunk->size)) { ++drops; return; }
         if (!logged) {
             receivedDma = dma;
@@ -232,7 +251,7 @@ struct CaptureSession::Impl {
         }
         std::shared_ptr<Frame> frame;
         for (const auto &candidate : pool)
-            if (candidate.use_count() == 1 && (!candidate->hardware || av_buffer_is_writable(candidate->hardware->buf[0]))) { frame = candidate; break; }
+            if (reusable(candidate)) { frame = candidate; break; }
         if (!frame) { ++drops; return; }
         if (dma) {
             if (!frame->hardware) throw std::runtime_error("Capture memory type changed; restart capture");
@@ -269,7 +288,7 @@ CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter
     auto &s = *impl;
     s.converter = std::move(converter);
     s.requireDma = requireDma;
-    for (int i = 0; i < PoolSize; ++i) {
+    for (int i = 0; i < (s.converter ? HardwarePoolSize : PoolSize); ++i) {
         auto frame = std::make_shared<Frame>();
         if (!s.converter) frame->pixels.resize(size_t(Width) * 4 * Height);
         if (s.converter) frame->hardware = s.converter->allocate();
@@ -293,7 +312,8 @@ CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter
             // Import on the control loop whenever the producer has already
             // supplied layout metadata. Some producers fill it on first use.
             auto *b = buffer->buffer;
-            if (self.dma && b->n_datas && b->datas[0].chunk && b->datas[0].chunk->stride > 0) {
+            if (self.dma && !self.provisional && b->n_datas && b->datas[0].type == SPA_DATA_DmaBuf &&
+                b->datas[0].chunk && b->datas[0].chunk->stride > 0) {
                 try { self.converter->import(b, self.modifier, self.alpha); }
                 catch (const std::exception &e) { self.fail(e.what()); self.stopping = true; }
             }
@@ -363,6 +383,8 @@ Sample CaptureSession::next(int timeoutMs)
     impl->available.wait_for(lock, std::chrono::milliseconds(timeoutMs),
         [this] { return !impl->queue.empty() || !impl->error.empty(); });
     if (!impl->error.empty()) throw std::runtime_error(impl->error);
+    if (const auto since = impl->mismatchSince.load(); since && monotonicNs() - since > NegotiationGrace.count())
+        throw std::runtime_error("Negotiated DMA-BUF but received another memory type");
     return takeLatest(impl->queue, impl->drops);
 }
 void CaptureSession::checkError()

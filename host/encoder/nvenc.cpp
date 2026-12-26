@@ -30,7 +30,10 @@ void configureNvenc(AVCodecContext *context) {
         for (const auto &option : std::vector<std::pair<const char *, const char *>>{
                  {"preset", "p1"}, {"tune", "ull"}, {"profile", "high"}, {"rc", "vbr"},
                  {"rgb_mode", "yuv420"}, {"rc-lookahead", "0"}, {"zerolatency", "1"},
-                 {"delay", "0"}, {"forced-idr", "1"}})
+                 {"delay", "0"}, {"forced-idr", "1"},
+                 // P-frames use one reference. The driver default advertises
+                 // three, which lets a decoder hold back finished pictures.
+                 {"dpb_size", "1"}})
             check(av_opt_set(context->priv_data, option.first, option.second, 0), option.first);
 
 }

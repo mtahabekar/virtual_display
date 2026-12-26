@@ -62,6 +62,12 @@ class DisplayRecovery(unittest.TestCase):
         self.assertEqual(display.on(), 0)
         self.assertFalse(self.state.exists())
 
+    def test_rotated_output_uses_its_height(self):
+        output = dict(self.laptop, currentModeId="1", scale=1.25,
+                      modes=[{"id": "1", "size": {"width": 2560, "height": 1440}}])
+        for rotation, width in ((1, 2048), (4, 2048), (2, 1152), (8, 1152)):
+            self.assertEqual(display.logical_width(dict(output, rotation=rotation)), width)
+
     def test_inventory_failure_does_not_erase_recovery(self):
         display.save({"eDP-1"})
         self.inventory.return_value = []
@@ -74,15 +80,17 @@ class HeadsetLifecycle(unittest.TestCase):
     def setUp(self):
         self.time = Mock(return_value=0)
         self.run = Mock(return_value=(0, ""))
+        self.config = Mock(return_value=None)
         for target, name, value in ((headset.time, "monotonic", self.time), (headset, "run", self.run),
-                                    (headset, "log", Mock())):
+                                    (headset, "log", Mock()), (headset, "load_config", self.config)):
             patched = patch.object(target, name, value)
             patched.start()
             self.addCleanup(patched.stop)
         self.watch = headset.HeadsetWatch({"port": 1234}, False)
 
     def test_retry_without_another_usb_event(self):
-        self.run.side_effect = [(1, "offline"), (0, ""), (1, "busy"), (0, ""), (0, "")]
+        # reverse; reverse, reset-failed, start; reset-failed, start, launch
+        self.run.side_effect = [(1, "offline"), (0, ""), (0, ""), (1, "busy"), (0, ""), (0, ""), (0, "")]
         self.watch.observe({"usb"})
         self.watch.tick()
         self.watch.tick()
@@ -93,8 +101,54 @@ class HeadsetLifecycle(unittest.TestCase):
         self.time.return_value = 10
         self.watch.tick()
         self.watch.tick()
-        self.assertEqual(self.run.call_count, 5)
+        self.assertEqual(self.run.call_count, 7)
         self.assertEqual(self.run.call_args.args[-3:], ("--ei", "streams", "2"))
+
+    def attach(self):
+        self.watch.observe({"usb"})
+        self.watch.tick()
+        self.run.reset_mock()
+
+    def commands(self):
+        return [call.args[2:] if call.args[0] == "systemctl" else call.args[3:] for call in self.run.call_args_list]
+
+    def check(self, now, states):
+        self.run.reset_mock()
+        self.run.side_effect = lambda *args, **_: (0, states if "is-active" in args else "")
+        self.time.return_value = now
+        self.watch.tick()
+        return [command for command in self.commands() if command[0] == "start"]
+
+    def test_restarts_only_services_that_systemd_gave_up_on(self):
+        self.attach()
+        self.assertEqual(self.check(10, "failed\nfailed"), [])  # not due yet
+        for now, states in ((20, "active\nactive"), (40, "activating\nfailed"), (60, "active\nactivating"),
+                            (80, "inactive\nfailed"), (100, "active\ninactive"), (120, "Failed to connect to bus")):
+            self.assertEqual(self.check(now, states), [], states)
+        self.assertEqual(self.check(140, "active\nfailed"), [("start", "quest-streams.service")])
+        self.assertEqual(self.commands()[1], ("reset-failed", *headset.SERVICES))
+        self.assertEqual(self.check(160, "failed\nfailed"), [])  # backing off
+        self.assertEqual(self.check(180, "failed\ninactive"), [("start", "quest-displays.service")])
+
+    def test_recovery_backs_off_until_healthy(self):
+        self.attach()
+        restarts = [now for now in range(20, 2000, 20) if self.check(now, "active\nfailed")]
+        gaps = [b - a for a, b in zip(restarts, restarts[1:])]
+        self.assertEqual(gaps[:4], [40, 60, 120, 240])
+        self.assertEqual(set(gaps[4:]), {300})
+        self.check(2000, "active\nactive")
+        self.assertEqual(self.watch.recovery_delay, headset.RECOVERY_DELAY)
+
+    def test_port_change_refreshes_tunnel(self):
+        self.attach()
+        for config in (None, {"port": "bad"}, {"port": True}, {"port": 0}, {"port": 1234}):
+            self.config.return_value = config
+            self.check(self.time.return_value + 20, "active\nactive")
+            self.assertTrue(self.watch.tunnel_ready, config)
+        self.config.return_value = {"port": 4321}
+        self.check(self.time.return_value + 20, "active\nactive")
+        self.check(self.time.return_value + 1, "active\nactive")
+        self.assertEqual(self.commands(), [("reverse", "tcp:27183", "tcp:4321")])
 
     def test_grace_reconnect_and_failed_stop(self):
         self.watch.observe({"usb"})
@@ -105,7 +159,7 @@ class HeadsetLifecycle(unittest.TestCase):
         self.watch.tick()
         self.watch.observe({"usb"})
         self.watch.tick()
-        self.run.assert_called_once_with("adb", "-s", "usb", "reverse", "tcp:1234", "tcp:1234", timeout=5)
+        self.run.assert_called_once_with("adb", "-s", "usb", "reverse", "tcp:27183", "tcp:1234", timeout=5)
         self.watch.observe(set())
         self.time.return_value = 5
         self.run.side_effect = [(1, "busy"), (0, "")]
@@ -122,7 +176,7 @@ class HeadsetLifecycle(unittest.TestCase):
         with patch.object(headset.select, "select", return_value=([1], [], [])), \
              patch.object(headset.os, "read", side_effect=[record[:2], record[2:], b"", record, b""]):
             headset.track(self.watch, Mock())
-            self.assertEqual(self.run.call_count, 3)
+            self.assertEqual(self.run.call_count, 4)
             self.run.reset_mock()
             headset.track(self.watch, Mock())
             self.assertEqual(self.run.call_count, 1)

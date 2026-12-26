@@ -44,7 +44,9 @@ def is_quest(output):
 
 def logical_width(output):
     mode = next((m for m in output.get("modes", []) if str(m.get("id")) == str(output.get("currentModeId"))), {})
-    width = mode.get("size", {}).get("width") or output.get("size", {}).get("width", 0)
+    # KScreen lists modes unrotated; 2 and 8 are its quarter turns.
+    side = "height" if output.get("rotation") in (2, 8) else "width"
+    width = mode.get("size", {}).get(side) or output.get("size", {}).get("width", 0)
     return round(width / (output.get("scale") or 1))
 
 

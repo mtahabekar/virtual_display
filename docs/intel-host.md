@@ -26,13 +26,21 @@ Intel uses H.264 High, NV12, no B-frames, one-frame async depth, VBR with a maxi
 
 Upload drivers may perform CPU staging copies internally; the CPU path is not claimed to have exactly one total physical memory copy. Imported buffers must be compatible with the selected Intel device; cross-GPU zero-copy is not promised.
 
-DMA-BUF negotiation prefers packed BGRA/BGRx with an explicit modifier. The converter advertises linear layout plus the modifier exported by an Intel-allocated RGB surface. It supports one packed plane/object, validates DMA-BUF size/layout, and imports a DRM PRIME 2 surface. Unsupported layouts/imports fall back to CPU in `auto`. Formats/modifiers not supported here are not silently interpreted as linear. GPU capture is reported only after an actual received DMA-BUF. `capture_memory=dmabuf` requires it; `cpu` avoids it; `auto` permits CPU negotiation or one capture restart after a GPU error.
+DMA-BUF negotiation prefers packed BGRA/BGRx with an explicit modifier. The converter advertises linear layout plus the modifier exported by an Intel-allocated RGB surface. It supports one packed plane/object, validates DMA-BUF size/layout, and imports a DRM PRIME 2 surface. Unsupported layouts/imports fall back to CPU in `auto`. Formats/modifiers not supported here are not silently interpreted as linear. GPU capture is reported only after an actual received DMA-BUF. `capture_memory=dmabuf` requires it; `cpu` avoids it; `auto` permits CPU negotiation, or CPU capture after repeated DMA-BUF failures.
+
+## Frame rate limit
+
+KWin 5.27.11 [throttles each screencast](https://github.com/KDE/kwin/blob/v5.27.11/src/plugins/screencast/screencaststream.cpp) to the negotiated maximum of 60 FPS. `recordFrame()` compares the frame interval with the time since the previous frame was *queued*, which is after its rendering or readback finished. The achievable rate is therefore about `1000 / (16.7 + t)` FPS, where `t` is KWin's time in milliseconds to produce one frame.
+
+A producer reproducing that logic on a private PipeWire instance gave 38.4 FPS for `t` = 9.6 ms and 55.6 FPS for `t` = 1 ms. Two-second averages from the live service with CPU capture peaked at 43.4 FPS across about 3,000 samples. The consumer cannot raise the limit: KWin offers no maximum above the output's 60 Hz. DMA-BUF capture removes the readback, which is the part that can be avoided.
 
 ## Lifetime, scheduling and recovery
 
-The CPU path still copies and requeues within the native PipeWire RT process callback. Intel DMA-BUF import is cached per buffer; import occurs on the control loop when metadata is ready, otherwise once on first use. The callback performs only GPU copy/conversion, never H.264 encoding. It explicitly waits at most 2 ms with `vaSyncSurface2` for that conversion. Driver calls themselves are not a hard real-time guarantee.
+The CPU path still copies and requeues within the native PipeWire RT process callback. Intel DMA-BUF import is cached per buffer; import occurs on the control loop when metadata is ready, otherwise once on first use. The callback performs only GPU copy/conversion, never H.264 encoding. It waits up to 100 ms with `vaSyncSurface2` for that conversion, which takes about 2 ms on an idle GPU but exceeded 8 ms when other work competed for it. A slow conversion delays that one frame. Driver calls themselves are not a hard real-time guarantee.
 
-If conversion cannot complete within that bound, the stream fails and quarantines the producer buffer and owned destination. Shutdown waits off the RT thread for pending GPU reads before destroying the PipeWire stream. `auto` then retries CPU capture once. It never requeues a buffer still being read by Intel or holds producer buffers through asynchronous encoding. The imported surface is released on buffer removal; encoded/static-repeat frames retain owned NV12 surfaces independently. Pool reuse also checks FFmpeg buffer writability.
+If conversion cannot complete within that bound, the capture attempt fails and quarantines the producer buffer and owned destination. Shutdown waits off the RT thread for pending GPU reads before destroying the PipeWire stream. Capture is then restarted, still on DMA-BUF. After three failures without a healthy minute in between, `auto` uses CPU capture until streaming restarts and `dmabuf` fails. The encoder and the last frame survive these restarts, so the client stays connected.
+
+KWin settles DMA-BUF in two rounds, and shared-memory buffers from the first can still arrive. They are skipped; if they continue for 500 ms, capture is restarted in the same way. It never requeues a buffer still being read by Intel or holds producer buffers through asynchronous encoding. The imported surface is released on buffer removal; encoded/static-repeat frames retain owned NV12 surfaces independently. Pool reuse checks that the surface has no other reference. It must not use `av_buffer_is_writable()`: FFmpeg allocates VAAPI surfaces read-only, so that check rejects every new surface and freezes the stream on its first frame.
 
 This follows the pinned KWin 5.27 producer synchronization model. It does not implement newer explicit-sync timeline protocols; future compositor/PipeWire changes need revalidation. Reference APIs: [PipeWire DMA-BUF handling](https://docs.pipewire.org/devel/page_dma_buf.html), [libva import descriptors](https://github.com/intel/libva/blob/2.20.0/va/va_drmcommon.h), [libva synchronization](https://intel.github.io/libva/group__api__core.html).
 
@@ -53,6 +61,10 @@ The synthetic Intel initialization smoke produced two forced IDR access units, e
 Focused tests cover configuration migration/validation, encoder selection/fallback permission, vendor-based device selection with shuffled numbering, two-stream bounds through existing protocol tests, Annex-B parameter-set recovery, and newest-raw-frame queue selection. No FPS, bitrate, thermal, resource or Quest performance comparisons were run.
 
 Final CMake configuration and build passed. CTest passed all five groups: diagnostics, CLI help, protocol lifetime, encoder logic and transport backpressure. The retained NVENC backend also passed its short two-IDR smoke check after removing the redundant application copy. `git diff --check` passed.
+
+## Isolated capture validation, December 2026
+
+The capture, Intel conversion, encoding and transport path was run end to end against a stand-in producer on a private PipeWire 1.0.5 instance. It used KWin 5.27.11's negotiation order, 16-buffer pool and throttle, with linear DMA-BUFs. Both streams held 55.6 FPS with no queue drops. Injected slow conversions, single and repeated timeouts, and a hung encoder call recovered as described above. This does not replace validation against the real compositor or on the headset, where tiled buffers, compositor load and decoding may behave differently.
 
 ## MANUAL VALIDATION REMAINING
 
