@@ -40,21 +40,95 @@ def quest_serials(listing):
     return serials
 
 
-def attach(serial, config):
-    port = config.get("port", 27183)
-    code, output = run("adb", "-s", serial, "reverse", f"tcp:{port}", f"tcp:{port}")
-    log(f"{serial} attached; reverse tunnel exit {code} {output}")
-    code, output = run("systemctl", "--user", "start", "quest-displays.service")
-    log(f"start quest-displays exit {code} {output}")
-    if config.get("launch_app_on_connect", True) is True:
-        code, output = run("adb", "-s", serial, "shell", "am", "start", "-S", "-n",
-                           f"{PACKAGE}/.ImmersiveActivity", "--ei", "streams", str(MONITOR_COUNT))
-        log(f"launch Quest client exit {code}")
+class HeadsetWatch:
+    """Reconcile the latest complete ADB listing, including during quiet periods."""
+
+    def __init__(self, config, displays_running):
+        self.port = config.get("port", 27183)
+        self.launch = config.get("launch_app_on_connect", True) is True
+        self.displays_running = displays_running
+        self.serial = None
+        self.missing_since = None
+        self.retry_after = 0
+        self.tunnel_ready = False
+        self.launch_pending = False
+
+    def observe(self, present):
+        if not present:
+            if self.missing_since is None:
+                self.missing_since = time.monotonic()
+                self.tunnel_ready = False
+                self.retry_after = 0
+            return
+        if self.serial not in present:
+            self.serial = min(present)
+            self.launch_pending = self.launch
+            self.tunnel_ready = False
+            self.retry_after = 0
+        self.missing_since = None
+
+    def command(self, action, *args, timeout=60):
+        code, output = run(*args, timeout=timeout)
+        log(f"{self.serial} {action} exit {code} {output}")
+        if code:
+            self.retry_after = time.monotonic() + 5
+        return code == 0
+
+    def tick(self):
+        now = time.monotonic()
+        if now < self.retry_after:
+            return
+        if self.missing_since is not None:
+            if now - self.missing_since < UNPLUG_GRACE:
+                return
+            if self.displays_running and not self.command(
+                    "stop displays", "systemctl", "--user", "stop", "quest-displays.service"):
+                return
+            self.serial = None
+            self.displays_running = False
+            return
+        if not self.serial:
+            return
+        if not self.tunnel_ready:
+            port = f"tcp:{self.port}"
+            if not self.command("reverse", "adb", "-s", self.serial, "reverse", port, port, timeout=5):
+                return
+            self.tunnel_ready = True
+        if not self.displays_running:
+            if not self.command("start displays", "systemctl", "--user", "start", "quest-displays.service"):
+                return
+            self.displays_running = True
+        if self.launch_pending:
+            self.launch_pending = not self.command(
+                "launch client", "adb", "-s", self.serial, "shell", "am", "start", "-S", "-n",
+                f"{PACKAGE}/.ImmersiveActivity", "--ei", "streams", str(MONITOR_COUNT), timeout=10)
 
 
-def detach():
-    code, output = run("systemctl", "--user", "stop", "quest-displays.service")
-    log(f"headset detached; stop quest-displays exit {code} {output}")
+def track(watch, tracker):
+    fd, buffer = tracker.stdout.fileno(), b""
+    # An ADB server restart invalidates reverse mappings, even when the same
+    # headset is in its first listing. Wait for that listing before acting.
+    watch.tunnel_ready = False
+    received = False
+    while True:
+        if select.select([fd], [], [], 0.5)[0]:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return
+            buffer += chunk
+            # Each update is a 4-digit hex length followed by the full listing.
+            while len(buffer) >= 4:
+                if any(c not in b"0123456789abcdefABCDEF" for c in buffer[:4]):
+                    log("Invalid ADB tracking record")
+                    return
+                size = int(buffer[:4], 16)
+                if len(buffer) < 4 + size:
+                    break
+                watch.observe(quest_serials(buffer[4:4 + size].decode(errors="replace")))
+                received = True
+                buffer = buffer[4 + size:]
+        if received or watch.missing_since is not None:
+            watch.tick()
 
 
 def main():
@@ -62,44 +136,17 @@ def main():
         config = json.loads(CONFIG.read_text())
     except (OSError, ValueError):
         config = {}
-    attached = None          # serial currently owning the monitors
-    missing_since = time.monotonic()
     code, _ = run("systemctl", "--user", "is-active", "--quiet", "quest-displays.service")
-    displays_running = code == 0
+    watch = HeadsetWatch(config, code == 0)
     while True:
-        tracker = subprocess.Popen(["adb", "track-devices", "-l"], stdout=subprocess.PIPE)
-        fd, buffer = tracker.stdout.fileno(), b""
-        while tracker.poll() is None:
-            if select.select([fd], [], [], 0.5)[0]:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                buffer += chunk
-                # Each update is a 4-digit hex length followed by the full device listing.
-                while len(buffer) >= 4:
-                    size = int(buffer[:4], 16)
-                    if len(buffer) < 4 + size:
-                        break
-                    present = quest_serials(buffer[4:4 + size].decode(errors="replace"))
-                    buffer = buffer[4 + size:]
-                    if attached in present:
-                        if missing_since is not None:
-                            # A brief USB drop loses the reverse tunnel; the client reconnects once it is back.
-                            code, output = run("adb", "-s", attached, "reverse", f"tcp:{config.get('port', 27183)}", f"tcp:{config.get('port', 27183)}")
-                            log(f"{attached} returned; reverse tunnel exit {code} {output}")
-                        missing_since = None
-                    elif present:
-                        attached, missing_since = sorted(present)[0], None
-                        attach(attached, config)
-                        displays_running = True
-                    elif missing_since is None:
-                        missing_since = time.monotonic()
-            if (attached or displays_running) and missing_since is not None and \
-                    time.monotonic() - missing_since >= UNPLUG_GRACE:
-                detach()
-                attached, displays_running = None, False
-        tracker.kill()
-        tracker.wait()
+        with subprocess.Popen(["adb", "track-devices", "-l"], stdout=subprocess.PIPE) as tracker:
+            try:
+                track(watch, tracker)
+            finally:
+                tracker.kill()
+        # A dead tracker alone is not evidence that USB disconnected.
+        if watch.missing_since is not None:
+            watch.tick()
         log("adb track-devices ended; restarting")
         time.sleep(2)
 

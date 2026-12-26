@@ -1,7 +1,6 @@
 import importlib.util
 from pathlib import Path
-import socket
-import threading
+from unittest.mock import Mock
 import unittest
 
 spec = importlib.util.spec_from_file_location("receiver", Path(__file__).resolve().parents[1] / "tools/receiver.py")
@@ -23,19 +22,14 @@ class ReceiverTests(unittest.TestCase):
             with self.assertRaises(ValueError): receiver.parse_header(header)
 
     def test_fragmented_tcp(self):
-        a, b = socket.socketpair()
-        try:
-            data = self.header() + b"test"
-            def send():
-                for byte in data: a.sendall(bytes([byte]))
-                a.close()
-            t = threading.Thread(target=send); t.start()
-            header = receiver.read_exact(b, 32)
-            self.assertEqual(receiver.parse_header(header)[2], 4)
-            self.assertEqual(receiver.read_exact(b, 4), b"test")
-            with self.assertRaises(EOFError): receiver.read_exact(b, 1)
-            t.join()
-        finally: a.close(); b.close()
+        sock = Mock()
+        # Deterministic one-byte reads, regardless of TCP coalescing.
+        sock.recv.side_effect = [bytes([byte]) for byte in self.header() + b"test"] + [b"x", b""]
+        header = receiver.read_exact(sock, 32)
+        self.assertEqual(receiver.parse_header(header)[2], 4)
+        self.assertEqual(receiver.read_exact(sock, 4), b"test")
+        with self.assertRaisesRegex(EOFError, "inside a frame"):
+            receiver.read_exact(sock, 2)
 
     def test_annexb_parameter_sets(self):
         self.assertEqual(receiver.annexb_types(b"\0\0\0\1\x67ab\0\0\1\x68cd\0\0\1\x65ef"), {7, 8, 5})

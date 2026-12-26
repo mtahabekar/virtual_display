@@ -1,20 +1,23 @@
 #include "tcp_server.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <chrono>
 #include <unistd.h>
 #include <stdexcept>
 
 namespace quest {
 static constexpr size_t MaxPayload = 8 * 1024 * 1024;
-std::vector<uint8_t> framePacket(const EncodedPacket &p)
+static std::array<uint8_t, 32> packetHeader(const EncodedPacket &p)
 {
     if (p.monitorId < 0 || p.monitorId >= MonitorCount || p.ptsUs < 0 || p.bytes.empty() || p.bytes.size() > MaxPayload)
         throw std::runtime_error("Invalid encoded packet");
-    std::vector<uint8_t> result(32 + p.bytes.size());
+    std::array<uint8_t, 32> result;
     const uint8_t prefix[] = {'Q', 'S', 'T', 'V', 1, 1, uint8_t(p.monitorId), 1};
     std::copy(std::begin(prefix), std::end(prefix), result.begin());
     size_t position = 8;
@@ -23,9 +26,25 @@ std::vector<uint8_t> framePacket(const EncodedPacket &p)
     };
     put(2560, 2); put(1440, 2); put(60, 2); put(1, 2);
     put(p.ptsUs, 8); put(p.bytes.size(), 4); put(p.keyframe ? 1 : 0, 4);
-    std::copy(p.bytes.begin(), p.bytes.end(), result.begin() + 32);
     return result;
 }
+// Scatter/gather keeps the encoder's allocation intact, even across short
+// writes. The offset counts bytes across both parts of the QSTV packet.
+ssize_t TransportServer::Packet::sendTo(int client, size_t offset)
+{
+    iovec parts[2];
+    msghdr message{};
+    message.msg_iov = parts;
+    if (offset < header.size()) {
+        parts[message.msg_iovlen++] = {header.data() + offset, header.size() - offset};
+        offset = 0;
+    } else {
+        offset -= header.size();
+    }
+    parts[message.msg_iovlen++] = {payload.data() + offset, payload.size() - offset};
+    return sendmsg(client, &message, MSG_NOSIGNAL);
+}
+
 TransportServer::TransportServer(uint16_t port)
 {
     listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -40,65 +59,97 @@ TransportServer::TransportServer(uint16_t port)
     socklen_t size = sizeof(address);
     getsockname(listener, reinterpret_cast<sockaddr *>(&address), &size);
     boundPort = ntohs(address.sin_port);
+    wakeFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeFd < 0) { close(listener); throw std::runtime_error("Cannot create transport eventfd"); }
     try { worker = std::thread([this] { run(); }); }
-    catch (...) { close(listener); throw; }
+    catch (...) { close(wakeFd); close(listener); throw; }
 }
 TransportServer::~TransportServer()
 {
     stopping = true;
+    wake();
     if (worker.joinable()) worker.join();
-    if (listener >= 0) close(listener);
+    close(wakeFd);
+    close(listener);
+}
+void TransportServer::wake()
+{
+    // EAGAIN means a wakeup is already pending.
+    while (eventfd_write(wakeFd, 1) < 0 && errno == EINTR) {}
+}
+bool TransportServer::clientReady(int selectedId)
+{
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!connected || disconnect) return false;
+    if (selectedId >= 0) return sentKeyframe.at(selectedId);
+    return std::all_of(sentKeyframe.begin(), sentKeyframe.end(), [](bool sent) { return sent; });
 }
 void TransportServer::publish(EncodedPacket p)
 {
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (!connected || disconnect) return;
-        if (waitingForKeyframe.at(p.monitorId) && !p.keyframe) { ++dropped; return; }
-    }
-    // Framing allocates and copies the complete access unit. Keep that work out
-    // of the shared queue lock so one high-rate stream cannot block the other
-    // encoder workers long enough to starve their two-frame capture queues.
-    auto framed = framePacket(p);
-    std::lock_guard<std::mutex> lock(mutex);
+    Packet packet{packetHeader(p), std::move(p.bytes)};
+    std::unique_lock<std::mutex> lock(mutex);
     if (!connected || disconnect) return;
-    if (waitingForKeyframe.at(p.monitorId)) {
-        if (!p.keyframe) { ++dropped; return; }
+    if (waitingForKeyframe[p.monitorId] && !p.keyframe) { ++dropped; return; }
+
+    // Disconnect instead of silently dropping predictive H.264 frames.
+    if (queue.size() >= 12 || queuedBytes + packet.size() > 16 * 1024 * 1024) {
+        dropped += queue.size() + 1;
+        disconnect = true;
+        ++slow;
+    } else {
         waitingForKeyframe[p.monitorId] = false;
+        queuedBytes += packet.size();
+        queue.push_back(std::move(packet));
+        if (queue.size() > 1) return; // worker already has work
     }
-    // Disconnect instead of silently dropping predictive H.264 frames. On
-    // reconnect all streams resume from a newly requested IDR with SPS/PPS.
-    if (queue.size() >= 12 || queuedBytes + framed.size() > 16 * 1024 * 1024) {
-        dropped += queue.size() + 1; queue.clear(); queuedBytes = 0;
-        disconnect = true; ++slow; return;
-    }
-    queuedBytes += framed.size(); queue.push_back(std::move(framed));
+    lock.unlock();
+    wake();
 }
 void TransportServer::run()
 {
     int client = -1;
-    std::vector<uint8_t> pending;
+    Packet pending{};
     size_t offset = 0;
-    auto progress = std::chrono::steady_clock::now();
+    using Clock = std::chrono::steady_clock;
+    auto progress = Clock::now();
     auto closeClient = [&] {
         if (client >= 0) close(client);
-        client = -1; pending.clear(); offset = 0;
+        client = -1; pending = {}; offset = 0;
+        std::deque<Packet> discarded;
         std::lock_guard<std::mutex> lock(mutex);
-        connected = false; disconnect = false; queue.clear(); queuedBytes = 0;
+        connected = false; disconnect = false; discarded.swap(queue); queuedBytes = 0;
         waitingForKeyframe.fill(true);
+        sentKeyframe.fill(false);
     };
     while (!stopping) {
         {
             std::unique_lock<std::mutex> lock(mutex);
             if (disconnect) { lock.unlock(); closeClient(); }
-            else if (pending.empty() && !queue.empty()) {
+            else if (pending.payload.empty() && !queue.empty()) {
                 pending = std::move(queue.front()); queue.pop_front();
                 queuedBytes -= pending.size(); offset = 0;
-                progress = std::chrono::steady_clock::now();
+                progress = Clock::now();
             }
         }
-        pollfd fds[2] = {{listener, POLLIN, 0}, {client, short(POLLIN | (pending.empty() ? 0 : POLLOUT)), 0}};
-        if (poll(fds, 2, 10) < 0) { if (errno == EINTR) continue; break; }
+        const bool writing = !pending.payload.empty();
+        pollfd fds[] = {{listener, POLLIN, 0}, {client, short(POLLIN | (writing ? POLLOUT : 0)), 0},
+                        {wakeFd, POLLIN, 0}};
+        int timeout = -1;
+        if (writing) {
+            const auto deadline = progress + std::chrono::seconds(2);
+            const auto now = Clock::now();
+            if (now >= deadline) { ++slow; closeClient(); continue; }
+            timeout = int(std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count());
+        }
+        if (poll(fds, 3, timeout) < 0) { if (errno == EINTR) continue; break; }
+        if (stopping) break;
+        if (fds[2].revents & POLLIN) {
+            eventfd_t value;
+            while (eventfd_read(wakeFd, &value) < 0 && errno == EINTR) {}
+        }
+        // This is a one-way protocol. EOF, errors and incoming data all end
+        // the old connection before we process a simultaneous reconnect.
+        if (fds[1].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) closeClient();
         if (fds[0].revents & POLLIN) {
             int next = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
             if (next >= 0) {
@@ -115,23 +166,18 @@ void TransportServer::run()
                 }
             }
         }
-        if (client < 0) continue;
-        if (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL)) { closeClient(); continue; }
-        if (fds[1].revents & POLLIN) {
-            // No client-to-host messages, input, or control protocol exists.
-            char byte;
-            const auto count = recv(client, &byte, 1, MSG_PEEK);
-            if (count == 0 || count > 0 || (count < 0 && errno != EAGAIN && errno != EINTR)) { closeClient(); continue; }
-        }
-        if (!pending.empty() && (fds[1].revents & POLLOUT)) {
-            const auto n = send(client, pending.data() + offset, pending.size() - offset, MSG_NOSIGNAL);
+        if (!pending.payload.empty() && (fds[1].revents & POLLOUT)) {
+            const auto n = pending.sendTo(client, offset);
             if (n > 0) {
-                offset += size_t(n); progress = std::chrono::steady_clock::now();
-                if (offset == pending.size()) { pending.clear(); offset = 0; }
+                offset += size_t(n); progress = Clock::now();
+                if (offset == pending.size()) {
+                    if (pending.header[31] & 1) { // QSTV keyframe flag
+                        std::lock_guard<std::mutex> lock(mutex);
+                        sentKeyframe[pending.header[6]] = true;
+                    }
+                    pending = {}; offset = 0;
+                }
             } else if (n < 0 && errno != EAGAIN && errno != EINTR) { closeClient(); continue; }
-        }
-        if (!pending.empty() && std::chrono::steady_clock::now() - progress > std::chrono::seconds(2)) {
-            ++slow; closeClient();
         }
     }
     closeClient();

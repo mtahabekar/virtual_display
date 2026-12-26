@@ -36,9 +36,9 @@ If conversion cannot complete within that bound, the stream fails and quarantine
 
 This follows the pinned KWin 5.27 producer synchronization model. It does not implement newer explicit-sync timeline protocols; future compositor/PipeWire changes need revalidation. Reference APIs: [PipeWire DMA-BUF handling](https://docs.pipewire.org/devel/page_dma_buf.html), [libva import descriptors](https://github.com/intel/libva/blob/2.20.0/va/va_drmcommon.h), [libva synchronization](https://intel.github.io/libva/group__api__core.html).
 
-The raw queue holds at most two frames; dequeue selects the newest and counts stale raw drops. The fixed pool also bounds retained frames. Capture/queue drop and encoded-frame counters remain lightweight. QSTV framing and transport scheduling remain unchanged: two valid stream IDs, one TCP connection, complete Annex-B AUs, monotonic timestamps, startup/reconnect IDRs with SPS/PPS, bounded packet queue, and slow-client disconnect. Allocation/framing remains outside the shared transport mutex. No arbitrary encoded predictive-frame dropping was added.
+The raw queue holds at most two frames. Dequeue selects the newest and counts stale raw drops. The fixed pool also bounds retained frames. QSTV retains two valid stream IDs, one TCP connection, complete Annex-B AUs, monotonic timestamps, startup/reconnect IDRs with SPS/PPS, a bounded packet queue and slow-client disconnection. An eventfd wakes the sender for newly queued packets and shutdown. The sender uses scatter/gather writes and tracks progress across both header and payload. No encoded predictive frames are dropped to improve freshness.
 
-The USB watcher, reconnect grace, ADB reverse creation, app launch with `--ei streams 2`, and stop-on-long-disconnect behavior remain unchanged. So do physical-output restore hooks, the connection delay before blanking physical outputs, the disconnected delay before restoring them, and layout recovery. `quest-displays` is not enabled at login by the installer instructions.
+The USB watcher refreshes ADB reverse on reconnect or tracker restart, retries failed commands and retains the three-second grace period for reported disconnects. The client launches with `--ei streams 2`. Headset mode waits for the sender to write a complete keyframe for each selected stream before starting the 1.5-second delay. Recovery starts after four seconds without a ready client or on shutdown. Both service stop hooks remain in place. The installer leaves `quest-displays` disabled at login on new installs.
 
 ## Configuration and deployment
 
@@ -46,7 +46,7 @@ New defaults add `encoder`, `allow_nvenc_fallback`, `capture_memory`, `intel_ren
 
 The minimum new build dependency is `libva-dev` 2.20 or newer. The existing bootstrap script extracts matching Noble headers into `.deps`; it does not install drivers or replace libraries. Intel runtime support uses the installed `iHD` media driver. No kernel, Mesa, Plasma, BIOS or CUDA changes were made. Built changes are not automatically installed into the currently running service.
 
-## Validation scope
+## Historical Intel implementation validation
 
 The synthetic Intel initialization smoke produced two forced IDR access units, each with SPS/PPS, through RGB upload, Intel VPP and VAAPI H.264. A brief live DMA-BUF attempt received CPU memory from the already-active screencast node; it did not establish DMA-BUF operation. The strict mode now rejects that condition clearly. No services or display layout were changed to investigate it. Intel DMA-BUF negotiation/conversion with an otherwise unconsumed node remains a manual check.
 

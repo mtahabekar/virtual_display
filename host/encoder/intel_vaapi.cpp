@@ -150,6 +150,10 @@ void IntelVaapi::settle() {
         vaSyncSurface(s.display, s.pending);
         s.pending = VA_INVALID_SURFACE;
     }
+    // Stopping skips remove_buffer callbacks. The encoder can outlive this
+    // capture session (CPU fallback), so release all producer imports here.
+    for (auto &item : s.imports) vaDestroySurfaces(s.display, &item.second.surface, 1);
+    s.imports.clear();
 }
 void IntelVaapi::remove(spa_buffer *buffer) {
     auto &s = *impl; std::lock_guard<std::mutex> lock(s.mutex);

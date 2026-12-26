@@ -1,5 +1,6 @@
 #include "capture.h"
 #include "latest.h"
+#include "layout.h"
 #include <pipewire/pipewire.h>
 #include <spa/buffer/meta.h>
 #include <spa/param/video/format-utils.h>
@@ -164,7 +165,7 @@ struct CaptureSession::Impl {
         self.dma = dma;
         self.modifier = info.modifier;
         self.alpha = info.format == SPA_VIDEO_FORMAT_BGRA;
-        if (!dma && !self.logged) {
+        if (!dma) {
             try {
                 for (auto &frame : self.pool) {
                     frame->pixels.resize(size_t(Width) * 4 * Height);
@@ -182,7 +183,8 @@ struct CaptureSession::Impl {
                 SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
                 SPA_PARAM_META_size, SPA_POD_Int(sizeof(spa_meta_header)))),
         };
-        pw_stream_update_params(self.stream, params, 2);
+        if (pw_stream_update_params(self.stream, params, 2) < 0)
+            self.fail("Failed to request PipeWire capture buffers");
     }
     // Runs on the PipeWire data thread (RT_PROCESS). KWin 5.27 drives the stream
     // without pw_stream_trigger_process(), and a graph cycle returns at most one
@@ -228,11 +230,6 @@ struct CaptureSession::Impl {
                       << " modifier=" << (dma ? std::to_string(modifier) : "none") << '\n';
             logged = true;
         }
-        const uint32_t stride = d.chunk->stride > 0 ? uint32_t(d.chunk->stride) : Width * 4;
-        if (!dma && (stride < Width * 4 || uint64_t(d.chunk->offset) + uint64_t(stride) * (Height - 1) + Width * 4 > d.maxsize)) {
-            fail("Captured buffer is smaller than 2560x1440 BGRx");
-            return;
-        }
         std::shared_ptr<Frame> frame;
         for (const auto &candidate : pool)
             if (candidate.use_count() == 1 && (!candidate->hardware || av_buffer_is_writable(candidate->hardware->buf[0]))) { frame = candidate; break; }
@@ -242,9 +239,10 @@ struct CaptureSession::Impl {
             converter->import(buffer, modifier, alpha);
             converter->convert(buffer, frame->hardware.get());
         } else {
-        const auto *source = static_cast<const uint8_t *>(d.data) + d.chunk->offset;
-        for (int y = 0; y < Height; ++y)
-            memcpy(frame->pixels.data() + y * Width * 4, source + y * stride, Width * 4);
+            const auto stride = checkedStride(d.chunk->stride, d.chunk->offset, d.chunk->size, d.maxsize, Width * 4, Height);
+            const auto *source = static_cast<const uint8_t *>(d.data) + d.chunk->offset;
+            for (int y = 0; y < Height; ++y)
+                memcpy(frame->pixels.data() + y * Width * 4, source + y * stride, Width * 4);
         }
         const auto *header = static_cast<const spa_meta_header *>(
             spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(spa_meta_header)));
@@ -264,6 +262,9 @@ CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter
     bool ok = false;
     m.serial.toULongLong(&ok);
     if (!ok) throw std::runtime_error("Invalid capture target");
+    if (requireDma && !converter) throw std::runtime_error("DMA-BUF capture requires a converter");
+    const auto mods = converter ? converter->modifiers() : std::vector<uint64_t>{};
+    if (converter && mods.empty()) throw std::runtime_error("No DMA-BUF modifiers available");
     std::call_once(pipewireInit, [] { pw_init(nullptr, nullptr); });
     auto &s = *impl;
     s.converter = std::move(converter);
@@ -339,7 +340,6 @@ CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter
                 SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&maximum, &minimum, &maximum), 0);
             spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
             spa_pod_builder_push_choice(&b, &choice, SPA_CHOICE_Enum, 0);
-            const auto mods = s.converter->modifiers();
             spa_pod_builder_long(&b, mods.front());
             for (auto mod : mods) spa_pod_builder_long(&b, mod);
             spa_pod_builder_pop(&b, &choice);
@@ -359,11 +359,10 @@ uint64_t CaptureSession::dropped() const { return impl->drops.load(); }
 bool CaptureSession::usingDmaBuf() const { return impl->receivedDma.load(); }
 Sample CaptureSession::next(int timeoutMs)
 {
-    checkError();
     std::unique_lock<std::mutex> lock(impl->mutex);
     impl->available.wait_for(lock, std::chrono::milliseconds(timeoutMs),
         [this] { return !impl->queue.empty() || !impl->error.empty(); });
-    if (impl->queue.empty()) return {};
+    if (!impl->error.empty()) throw std::runtime_error(impl->error);
     return takeLatest(impl->queue, impl->drops);
 }
 void CaptureSession::checkError()

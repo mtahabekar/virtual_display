@@ -117,7 +117,7 @@ void VideoEncoder::drain()
     while (true) {
         const auto result = avcodec_receive_packet(context, packet);
         if (result == AVERROR(EAGAIN) || result == AVERROR_EOF) break;
-        check(result, "Receive NVENC packet");
+        check(result, "Receive hardware encoder packet");
         auto it = submitted.find(packet->pts);
         if (it != submitted.end()) {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - it->second).count();

@@ -6,11 +6,11 @@ The host supports Intel VAAPI H.264 encoding and retains NVIDIA NVENC for explic
 
 ## Lifecycle and display safety
 
-`quest-headset.service` is enabled for Plasma login. It uses `adb track-devices` to detect the Quest, recreate `adb reverse tcp:27183 tcp:27183`, start `quest-displays.service`, and launch the client with two streams. A brief USB disappearance retains the displays; a return recreates the tunnel. After the existing three-second disconnect grace, the watcher stops the displays and streaming.
+`quest-headset.service` is enabled for Plasma login. It uses `adb track-devices` to detect the Quest, recreate `adb reverse tcp:27183 tcp:27183`, start `quest-displays.service`, and launch the client with two streams. A brief USB disappearance or ADB tracker restart retains the displays and refreshes the tunnel on return. After three seconds of reported absence, the watcher stops the displays and streaming. Failed commands retry after five seconds, even without another USB event.
 
 **Do not enable quest-displays permanently at login.** The display service owns the virtual outputs and starts `quest-streams.service`. The stream launcher waits for verified state before starting capture/encoding.
 
-After the client stays connected for 1.5 seconds, headset mode disables enabled physical outputs. It restores the saved physical outputs after four seconds disconnected, on normal streaming exit, and through both services' `ExecStopPost` hooks. The layout helper prevents overlapping output origins when physical displays return. Encoder failure does not remove these recovery hooks.
+Headset mode waits for the host to send a complete keyframe for every selected stream and for the connection to stay up another 1.5 seconds before disabling physical outputs. This checks sender progress only. The protocol has no decoder acknowledgement. The host restores saved physical outputs after four seconds without a ready client, on normal streaming exit, and through both services' `ExecStopPost` hooks. The layout helper verifies which outputs are enabled and retains unresolved names for the next recovery attempt. An unplugged monitor does not block restoring the laptop.
 
 ```bash
 systemctl --user status quest-headset quest-displays quest-streams
@@ -24,7 +24,7 @@ systemctl --user stop quest-displays
 
 ## Build and install
 
-Dependencies: C++17, CMake, Python 3, Qt 5.15 development libraries, Wayland client/server and scanner, GLib, PipeWire/SPA headers, FFmpeg libavcodec/libavutil headers, and **libva-dev >= 2.20**. Runtime Intel encoding requires the Intel media VAAPI driver (`iHD`, Ubuntu package `intel-media-va-driver`) and access to the Intel render node. NVENC requires NVIDIA only when selected.
+Dependencies: C++17, CMake, Python 3, Qt 5.15 development libraries, Wayland client/server and scanner, PipeWire/SPA headers, FFmpeg libavcodec/libavutil headers, and **libva-dev >= 2.20**. Runtime Intel encoding requires the Intel media VAAPI driver (`iHD`, Ubuntu package `intel-media-va-driver`) and access to the Intel render node. NVENC requires NVIDIA only when selected.
 
 The existing local-extraction workflow includes matching Ubuntu Noble `libva-dev` headers; it does not install system packages or replace graphics drivers.
 
@@ -36,6 +36,13 @@ ctest --test-dir build --output-on-failure
 ```
 
 `-DQUEST_BUILD_MEDIA=OFF` builds only the display owner and diagnostic pattern. The media build uses installed runtime libraries and installed or project-local headers. Tests require normal local IPC access.
+
+The optional benchmark times Annex-B scanning and delivery of 200 synthetic 125,000-byte packets from publication to complete TCP loopback receipt. It excludes capture, hardware encoding, ADB and headset decoding. Use the same build type and machine load for comparisons.
+
+```bash
+cmake --build build --target transport-benchmark
+./build/transport-benchmark
+```
 
 To deploy after saving work in virtual monitors:
 
@@ -107,7 +114,7 @@ CPU path: PipeWire BGRx/BGRA → one owned CPU frame copy → Intel upload/VPP o
 
 Producer buffers return in the native PipeWire process callback after the necessary copy/conversion. Encoding only receives owned frames. The raw queue is capped at two; consumers take the newest and count stale raw drops. Encoded predictive frames are never discarded to implement freshness. Static repeats retain owned frames and use monotonic wire timestamps.
 
-QSTV v1 remains a 32-byte header plus one complete Annex-B H.264 access unit. Only IDs 0 and 1 are valid. Every IDR carries SPS/PPS; startup and reconnect request fresh IDRs. One loopback TCP connection, bounded packet queue and slow-client disconnection remain unchanged. Packet allocation/framing stays outside the shared transport queue lock. See [protocol.md](docs/protocol.md).
+QSTV v1 remains a 32-byte header plus one complete Annex-B H.264 access unit. Only IDs 0 and 1 are valid. Every IDR carries SPS/PPS. Startup and reconnect request fresh IDRs. One loopback TCP connection, bounded packet queue and slow-client disconnection remain unchanged. The sender wakes on new work and sends the header and encoded payload with `sendmsg`, avoiding another payload copy. See [protocol.md](docs/protocol.md).
 
 Manual recording (stop the normal streaming service first to avoid competing consumers):
 

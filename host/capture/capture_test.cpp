@@ -15,7 +15,7 @@ int main(int argc, char **argv)
     try {
         bool idOk, secondsOk;
         const int id = args[1].toInt(&idOk), seconds = args[2].toInt(&secondsOk);
-        if (!idOk || id < 0 || id > 2 || !secondsOk || seconds < 1 || seconds > 3600)
+        if (!idOk || id < 0 || id >= quest::MonitorCount || !secondsOk || seconds < 1 || seconds > 3600)
             throw std::runtime_error("Invalid monitor ID or duration");
         QDir dir(args[3]);
         if (!QDir().mkpath(dir.path())) throw std::runtime_error("Cannot create capture directory");

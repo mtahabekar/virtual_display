@@ -60,10 +60,11 @@ int main(int argc, char **argv)
         const int seconds = parser.value("seconds").toInt(&secOk), rate = parser.value("bitrate").toInt(&rateOk);
         const auto selection = parser.value("monitor");
         const int port = parser.value("listen").toInt(&portOk);
-        if (selection != "all") { const int id = selection.toInt(&idOk); idOk = idOk && id >= 0 && id < quest::MonitorCount; }
+        const int selectedId = selection == "all" ? -1 : selection.toInt(&idOk);
+        if (selection != "all") idOk = idOk && selectedId >= 0 && selectedId < quest::MonitorCount;
         if (!secOk || seconds < 0 || !rateOk || rate < 1 || rate > 150 || !portOk || port < 0 || port > 65535 ||
             !idOk)
-            throw std::runtime_error("Invalid duration, bitrate or monitor selection");
+            throw std::runtime_error("Invalid duration, bitrate, listen port or monitor selection");
         QDir directory(parser.value("output"));
         if (!QDir().mkpath(directory.path())) throw std::runtime_error("Cannot create output directory");
         QLockFile outputLock(directory.filePath("stream.lock"));
@@ -81,8 +82,19 @@ int main(int argc, char **argv)
         std::atomic<int> activeWorkers{0};
         std::array<QJsonObject, quest::MonitorCount> reports;
         const auto epoch = Clock::now();
+        // A failure creating the second worker must stop and join the first
+        // before any of the state it references is destroyed.
+        struct WorkerGuard {
+            std::vector<std::thread> &threads;
+            std::atomic<bool> &failed;
+            ~WorkerGuard() {
+                for (auto &worker : threads) {
+                    if (worker.joinable()) { failed = true; worker.join(); }
+                }
+            }
+        } guard{workers, failed};
         for (const auto &m : monitors) {
-            if (selection != "all" && selection != QString::number(m.id)) continue;
+            if (selectedId != -1 && selectedId != m.id) continue;
             ++activeWorkers;
             workers.emplace_back([&, m] {
                 struct Done { std::atomic<int> &count; ~Done() { --count; } } done{activeWorkers};
@@ -98,9 +110,10 @@ int main(int argc, char **argv)
                         .arg(m.id).arg(QString::fromStdString(encoder.name())).arg(QString::fromStdString(encoder.device())).arg(rate));
                     auto converter = memory == "cpu" ? nullptr : encoder.dmaConverter();
                     if (memory == "dmabuf" && !converter) throw std::runtime_error("DMA-BUF capture requires Intel VAAPI");
-                    auto capture = std::make_unique<quest::CaptureSession>(m, converter, memory == "dmabuf");
+                    std::unique_ptr<quest::CaptureSession> capture;
                     log(QString("[capture:%1] node=%2 serial=%3").arg(m.id).arg(m.node).arg(m.serial));
-                    auto started = Clock::now(), lastLog = started;
+                    auto started = Clock::now(), lastLog = started, attemptStarted = started;
+                    uint64_t earlierCaptured = 0, earlierDropped = 0;
                     uint64_t previousCapture = 0, previousEncoded = 0, previousBytes = 0;
                     uint64_t consumed = 0;
                     uint64_t repeated = 0, sourceTimestampRepeats = 0;
@@ -110,15 +123,25 @@ int main(int argc, char **argv)
                     bool forcePending = false;
                     while (!interrupted && !failed && (seconds == 0 || Clock::now() - started < std::chrono::seconds(seconds))) {
                         quest::Sample sample;
-                        try { sample = capture->next(); }
+                        try {
+                            if (!capture) {
+                                capture = std::make_unique<quest::CaptureSession>(m, converter, memory == "dmabuf");
+                                attemptStarted = Clock::now();
+                            }
+                            sample = capture->next();
+                            if (!sample && !lastSample && Clock::now() - attemptStarted > std::chrono::seconds(10))
+                                throw std::runtime_error("No captured frames after 10 seconds");
+                        }
                         catch (const std::exception &e) {
                             if (memory != "auto" || !converter) throw;
                             log(QString("[capture:%1] Intel DMA-BUF unavailable: %2; retrying CPU capture once").arg(m.id).arg(e.what()));
+                            if (capture) {
+                                earlierCaptured = capture->captured();
+                                earlierDropped = earlierCaptured - consumed;
+                            }
                             capture.reset(); // settle outstanding GPU reads before reusing the converter
                             converter.reset();
-                            capture = std::make_unique<quest::CaptureSession>(m);
                             lastSample.reset(); forcePending = true;
-                            consumed = previousCapture = 0;
                             continue;
                         }
                         if (transport) forcePending |= transport->takeKeyframeRequest(m.id);
@@ -136,24 +159,24 @@ int main(int argc, char **argv)
                                 ++consumed; lastSample = std::move(sample);
                             } else ++repeated;
                         }
-                        if (!consumed && Clock::now() - started > std::chrono::seconds(10))
-                            throw std::runtime_error("No captured frames after 10 seconds");
                         const auto now = Clock::now();
                         const double interval = std::chrono::duration<double>(now - lastLog).count();
                         if (interval >= 2) {
+                            const auto captured = earlierCaptured + capture->captured();
                             log(QString("[stream:%1] capture=%2 FPS encode=%3 FPS %4 Mbps queue_dropped=%5 encode_latency=%6 ms")
-                                .arg(m.id).arg((capture->captured()-previousCapture)/interval, 0, 'f', 1)
+                                .arg(m.id).arg((captured-previousCapture)/interval, 0, 'f', 1)
                                 .arg((encoder.frames-previousEncoded)/interval, 0, 'f', 1)
                                 .arg((encoder.bytes-previousBytes)*8e-6/interval, 0, 'f', 2)
-                                .arg(capture->dropped()).arg(encoder.frames ? encoder.latencyTotalMs/encoder.frames : 0, 0, 'f', 2));
-                            previousCapture=capture->captured(); previousEncoded=encoder.frames; previousBytes=encoder.bytes; lastLog=now;
+                                .arg(earlierDropped + capture->dropped()).arg(encoder.frames ? encoder.latencyTotalMs/encoder.frames : 0, 0, 'f', 2));
+                            previousCapture=captured; previousEncoded=encoder.frames; previousBytes=encoder.bytes; lastLog=now;
                         }
                     }
-                    const auto captured = capture->captured(), dropped = capture->dropped();
+                    if (!capture || !lastSample) throw std::runtime_error("No video frames captured on the final capture attempt");
+                    const auto captured = earlierCaptured + capture->captured(), dropped = earlierDropped + capture->dropped();
                     const double elapsed = std::chrono::duration<double>(Clock::now() - started).count();
                     encoder.flush();
                     if (record && !file.flush()) throw std::runtime_error("Could not flush output file");
-                    if (!consumed) throw std::runtime_error("No video frames captured");
+                    if (!encoder.frames) throw std::runtime_error("Encoder produced no video packets");
                     reports[m.id] = {{"monitor_id", m.id}, {"output", m.output}, {"pipewire_serial", m.serial},
                         {"width", 2560}, {"height", 1440}, {"target_fps", 60}, {"codec", "h264"}, {"encoder", QString::fromStdString(encoder.name())},
                         {"capture_memory", capture->usingDmaBuf() ? "dmabuf" : "cpu"},
@@ -177,22 +200,39 @@ int main(int argc, char **argv)
             // Headset mode: after a client has stayed connected briefly, physical displays go
             // off; after it has been gone for a few seconds, or when streaming ends, they return.
             const auto helper = QCoreApplication::applicationDirPath() + "/quest-laptop-display";
-            bool laptopOff = false, lastConnected = false;
-            auto changed = Clock::now();
+            enum class DisplayState { On, Off, Recovering };
+            auto display = DisplayState::On;
+            bool lastConnected = false;
+            auto changed = Clock::now(), retryAfter = changed;
+            uint64_t connection = 0;
             auto setLaptop = [&](bool off) {
                 const int code = QProcess::execute(helper, {off ? "off" : "on"});
                 log(QString("[headset-mode] laptop display %1 (helper exit %2)").arg(off ? "off" : "on").arg(code));
-                laptopOff = off;
+                return code == 0;
             };
             while (activeWorkers > 0) {
-                const bool connected = transport->clientConnected();
-                if (connected != lastConnected) { lastConnected = connected; changed = Clock::now(); }
-                const auto stable = Clock::now() - changed;
-                if (connected && !laptopOff && stable > std::chrono::milliseconds(1500)) setLaptop(true);
-                if (!connected && laptopOff && stable > std::chrono::seconds(4)) setLaptop(false);
+                const auto now = Clock::now();
+                const bool connected = transport->clientReady(selectedId);
+                const auto generation = transport->connections();
+                if (connected != lastConnected || (connected && generation != connection)) {
+                    lastConnected = connected;
+                    connection = generation;
+                    changed = retryAfter = now;
+                }
+                if (now >= retryAfter && !failed && !interrupted && connected && display == DisplayState::On &&
+                    now - changed > std::chrono::milliseconds(1500)) {
+                    // Even a failed disable can have changed a subset of outputs.
+                    display = setLaptop(true) ? DisplayState::Off : DisplayState::Recovering;
+                }
+                if (display == DisplayState::Off && !connected && now - changed > std::chrono::seconds(4))
+                    display = DisplayState::Recovering;
+                if (display == DisplayState::Recovering && now >= retryAfter) {
+                    if (setLaptop(false)) display = DisplayState::On;
+                    retryAfter = Clock::now() + std::chrono::seconds(5);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
             }
-            if (laptopOff) setLaptop(false);
+            if (display != DisplayState::On && !setLaptop(false)) failed = true;
         }
         for (auto &worker : workers) worker.join();
         QJsonArray results;

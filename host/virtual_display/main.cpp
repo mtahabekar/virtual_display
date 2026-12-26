@@ -165,8 +165,14 @@ public:
     }
     void checkStreamErrors() const
     {
-        for (const auto &s : streams)
+        for (const auto &s : streams) {
             if (!s.error.empty()) throw std::runtime_error(s.name + ": " + s.error);
+            if (!s.ready) continue;
+            if (s.node == UINT32_MAX) throw std::runtime_error(s.name + ": invalid PipeWire node");
+            for (int i = 0; i < s.id; ++i)
+                if (streams[i].ready && streams[i].node == s.node)
+                    throw std::runtime_error("Duplicate PipeWire node for distinct outputs");
+        }
     }
     bool complete() const
     {
@@ -205,10 +211,12 @@ public:
             {"screencast_bound_version", int(boundVersion)}, {"ready", ready},
             {"outputs", screens}, {"monitors", feeds}};
     }
-    void pump(int timeout)
+    bool pump(int timeout)
     {
+        bool dispatched = false;
         while (wl_display_prepare_read(display) != 0) {
             if (wl_display_dispatch_pending(display) < 0) failConnection();
+            dispatched = true;
         }
         int flushed = wl_display_flush(display);
         if (flushed < 0 && errno != EAGAIN) {
@@ -219,7 +227,7 @@ public:
         const int n = poll(&fd, 1, timeout);
         if (n < 0) {
             wl_display_cancel_read(display);
-            if (errno == EINTR) return;
+            if (errno == EINTR) return dispatched;
             throw std::runtime_error("Wayland poll failed");
         }
         if (n && (fd.revents & POLLIN)) {
@@ -228,7 +236,9 @@ public:
             wl_display_cancel_read(display);
         }
         if (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) failConnection();
-        if (wl_display_dispatch_pending(display) < 0) failConnection();
+        const int events = wl_display_dispatch_pending(display);
+        if (events < 0) failConnection();
+        return dispatched || events > 0;
     }
 
 private:
@@ -368,7 +378,9 @@ int main(int argc, char **argv)
             if (!displays.complete()) throw std::runtime_error("An owned output disappeared or changed its mode; stopping all outputs");
             const auto state = QJsonDocument(displays.snapshot(true)).toJson();
             if (state != last) { saveState(statePath, state); last = state; }
-            displays.pump(250);
+            // Timeouts only check for shutdown. Avoid a synchronous D-Bus
+            // round trip and rebuilding the state JSON on every idle tick.
+            while (!stopping && !displays.pump(250)) {}
         }
         QFile::remove(statePath);
         std::cerr << "[virtual-display] Stopping; releasing the owned outputs\n";

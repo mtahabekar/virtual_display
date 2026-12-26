@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import time
 
@@ -16,6 +17,19 @@ def ticks(pid):
         return None
 
 
+def gpu_sample(binary):
+    if not binary:
+        return None
+    try:
+        gpu = subprocess.run([binary, "--query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return str(exc)
+    if gpu.returncode:
+        return gpu.stderr.strip() or gpu.stdout.strip() or f"nvidia-smi exited with {gpu.returncode}"
+    return gpu.stdout.strip()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -26,6 +40,7 @@ def main():
         parser.error("a command is required after --")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     hz = os.sysconf("SC_CLK_TCK")
+    nvidia_smi = shutil.which("nvidia-smi")
     kwin = subprocess.run(["pgrep", "-x", "kwin_wayland"], capture_output=True, text=True).stdout.strip().splitlines()
     process = subprocess.Popen(command)
     pids = {"host": process.pid, **({"kwin": int(kwin[0])} if kwin else {})}
@@ -42,9 +57,7 @@ def main():
                 old = previous[name]
                 sample[name + "_cpu_percent_one_core"] = ((current-old)/hz/(now-last)*100) if current is not None and old is not None else None
                 previous[name] = current
-            gpu = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,utilization.encoder,utilization.decoder,memory.used",
-                                  "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
-            sample["gpu"] = gpu.stdout.strip() if gpu.returncode == 0 else gpu.stderr.strip()
+            sample["gpu"] = gpu_sample(nvidia_smi)
             samples.append(sample)
             last = now
     except BaseException:
@@ -54,7 +67,8 @@ def main():
         raise
     finally:
         args.output.write_text(json.dumps({"command": command, "returncode": process.poll(), "samples": samples,
-            "cpu_note": "100% means one fully used logical CPU. GPU utilization includes the desktop and test pattern.",
+            "cpu_note": "100% means one fully used logical CPU.",
+            "gpu_note": "Whole NVIDIA GPU, including desktop and test pattern. Null if nvidia-smi is absent. Intel usage is not measured.",
             "gpu_columns": ["gpu_percent", "encoder_percent", "decoder_percent", "memory_MiB"]}, indent=2))
     return process.returncode
 

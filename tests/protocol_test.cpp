@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 namespace {
+enum class Scenario { Success, Reject, DuplicateNode };
 struct Fake;
 struct FakeOutput {
     Fake *owner = nullptr;
@@ -20,7 +21,8 @@ struct Fake {
     wl_display *display = nullptr;
     std::array<FakeOutput, quest::MonitorCount> outputs;
     int requested = 0, closed = 0;
-    bool reject = false, invalid = false;
+    Scenario scenario = Scenario::Success;
+    bool invalid = false;
 };
 
 void bindOutput(wl_client *client, void *data, uint32_t version, uint32_t id)
@@ -59,10 +61,10 @@ void virtualRequest(wl_client *client, wl_resource *resource, uint32_t id, const
         if (++o.owner->closed == quest::MonitorCount) wl_display_terminate(o.owner->display);
     });
     o.global = wl_global_create(f.display, &wl_output_interface, 4, &o, bindOutput);
-    if (f.reject && o.id == 1)
+    if (f.scenario == Scenario::Reject && o.id == 1)
         zkde_screencast_stream_unstable_v1_send_failed(stream, "injected PipeWire initialization failure");
     else
-        zkde_screencast_stream_unstable_v1_send_created(stream, 100 + o.id);
+        zkde_screencast_stream_unstable_v1_send_created(stream, f.scenario == Scenario::DuplicateNode ? 100 : 100 + o.id);
 }
 void bindManager(wl_client *client, void *data, uint32_t version, uint32_t id)
 {
@@ -73,7 +75,7 @@ void bindManager(wl_client *client, void *data, uint32_t version, uint32_t id)
     wl_resource_set_implementation(r, &impl, data, nullptr);
 }
 
-bool scenario(bool reject)
+bool scenario(Scenario test)
 {
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) throw std::runtime_error("socketpair failed");
@@ -83,7 +85,7 @@ bool scenario(bool reject)
         close(sockets[0]);
         alarm(10);
         Fake f;
-        f.reject = reject;
+        f.scenario = test;
         f.display = wl_display_create();
         wl_global_create(f.display, &zkde_screencast_unstable_v1_interface, 3, &f, bindManager);
         if (!wl_client_create(f.display, sockets[1])) {
@@ -102,9 +104,11 @@ bool scenario(bool reject)
         VirtualDisplayManager manager;
         manager.connectDisplay();
         manager.create();
-        passed = !reject && manager.complete();
+        passed = test == Scenario::Success && manager.complete() && !manager.pump(5);
     } catch (const std::exception &e) {
-        passed = reject && std::string(e.what()).find("injected PipeWire") != std::string::npos;
+        const std::string error = e.what();
+        passed = (test == Scenario::Reject && error.find("injected PipeWire") != std::string::npos) ||
+                 (test == Scenario::DuplicateNode && error.find("Duplicate PipeWire") != std::string::npos);
         std::cerr << "[test] " << e.what() << '\n';
     }
     int status = 0;
@@ -116,5 +120,5 @@ bool scenario(bool reject)
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
-    return scenario(false) && scenario(true) ? 0 : 1;
+    return scenario(Scenario::Success) && scenario(Scenario::Reject) && scenario(Scenario::DuplicateNode) ? 0 : 1;
 }
