@@ -59,6 +59,27 @@ class GpuConfigTests(unittest.TestCase):
                        {'capture_memory': 'cuda'}, {'vbv_ms': 0}):
             with self.assertRaises(ValueError): launcher.encoder_arguments(config)
 
+    def test_frame_limiter_is_only_skipped_on_checked_kwin(self):
+        with patch.object(launcher, 'kwin_version', return_value='5.27.11') as version, patch('sys.stderr'):
+            self.assertEqual(launcher.frame_limit_arguments({}), [])
+            self.assertEqual(launcher.frame_limit_arguments({'kwin_frame_limit': True}), [])
+            version.assert_not_called()
+            self.assertEqual(launcher.frame_limit_arguments({'kwin_frame_limit': False}), ['--no-kwin-frame-limit'])
+            for other in ('5.27.12', '6.0.0', None):
+                version.return_value = other
+                self.assertEqual(launcher.frame_limit_arguments({'kwin_frame_limit': False}), [])
+            for invalid in (0, 'false', None):
+                with self.assertRaises(ValueError): launcher.frame_limit_arguments({'kwin_frame_limit': invalid})
+
+    def test_kwin_version_comes_from_the_running_compositor(self):
+        with patch.object(launcher.subprocess, 'run') as run:
+            for output, version in (('{"type":"s","data":["Info\\nKWin version: 5.27.11\\nQt: 5.15"]}', '5.27.11'),
+                                    ('{"type":"s","data":["none"]}', None), ('', None), ('[]', None)):
+                run.return_value = Mock(stdout=output)
+                self.assertEqual(launcher.kwin_version(), version)
+            run.side_effect = FileNotFoundError('busctl')
+            self.assertIsNone(launcher.kwin_version())
+
     def test_kwin_order_resolves_pci_every_login(self):
         devices = [{'pci': '0000:02:00.0', 'vendor': '0x10de', 'card': '/dev/dri/card1'},
                    {'pci': '0000:00:02.0', 'vendor': '0x8086', 'card': '/dev/dri/card9'}]

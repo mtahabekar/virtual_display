@@ -30,9 +30,13 @@ DMA-BUF negotiation prefers packed BGRA/BGRx with an explicit modifier. The conv
 
 ## Frame rate limit
 
-KWin 5.27.11 [throttles each screencast](https://github.com/KDE/kwin/blob/v5.27.11/src/plugins/screencast/screencaststream.cpp) to the negotiated maximum of 60 FPS. `recordFrame()` compares the frame interval with the time since the previous frame was *queued*, which is after its rendering or readback finished. The achievable rate is therefore about `1000 / (16.7 + t)` FPS, where `t` is KWin's time in milliseconds to produce one frame.
+KWin 5.27.11 [throttles each screencast](https://github.com/KDE/kwin/blob/v5.27.11/src/plugins/screencast/screencaststream.cpp) to the negotiated maximum of 60 FPS. `recordFrame()` compares the frame interval with the time since the previous frame was *queued*, which is after its rendering finished. The achievable rate is therefore about `1000 / (16.7 + t)` FPS, where `t` is the time in milliseconds between starting and queueing a frame.
 
-A producer reproducing that logic on a private PipeWire instance gave 38.4 FPS for `t` = 9.6 ms and 55.6 FPS for `t` = 1 ms. Two-second averages from the live service with CPU capture peaked at 43.4 FPS across about 3,000 samples. The consumer cannot raise the limit: KWin offers no maximum above the output's 60 Hz. DMA-BUF capture removes the readback, which is the part that can be avoided.
+On December 25, 2026 the live desktop held 41 FPS on one screen under continuous motion with Intel DMA-BUF capture, which implies `t` of about 7.5 ms. Earlier two-second averages with NVENC and CPU capture peaked at 43.4 FPS. DMA-BUF lowered CPU use and encoder latency but did not raise the frame rate. A stand-in producer with KWin's limiter and a 7.5 ms hand-over gave 41.7 FPS; the same producer without the limiter gave 60.0 FPS and captured changes about 15 ms sooner.
+
+KWin offers a maximum between 1 and 60 FPS, and skips the limiter when the negotiated numerator is zero. PipeWire compares fractions by cross-multiplication, so the undefined value `0/0` passes that range check. `kwin_frame_limit: false` requests it.
+
+**Risk:** this relies on undefined input to the compositor. KWin 5.27.11 contains one division by the negotiated denominator, in `ScreenCastStream::framerate()`, which nothing calls, and Ubuntu's 5.27.11-0ubuntu3 patches do not touch this code. In a version that did use it, KWin could crash and end the desktop session. The launcher therefore ignores the setting unless the running compositor reports 5.27.11. Check the source again before adding a version to `UNLIMITED_KWIN`.
 
 ## Lifetime, scheduling and recovery
 
@@ -64,7 +68,7 @@ Final CMake configuration and build passed. CTest passed all five groups: diagno
 
 ## Isolated capture validation, December 2026
 
-The capture, Intel conversion, encoding and transport path was run end to end against a stand-in producer on a private PipeWire 1.0.5 instance. It used KWin 5.27.11's negotiation order, 16-buffer pool and throttle, with linear DMA-BUFs. Both streams held 55.6 FPS with no queue drops. Injected slow conversions, single and repeated timeouts, and a hung encoder call recovered as described above. This does not replace validation against the real compositor or on the headset, where tiled buffers, compositor load and decoding may behave differently.
+The capture, Intel conversion, encoding and transport path was run end to end against a stand-in producer on a private PipeWire 1.0.5 instance. It used KWin 5.27.11's negotiation order, 16-buffer pool and throttle, with linear DMA-BUFs. Both streams held 55.6 FPS with no queue drops, assuming a 1 ms hand-over; the real desktop is slower, as described above. Injected slow conversions, single and repeated timeouts, and a hung encoder call recovered as described above. This does not replace validation against the real compositor or on the headset, where tiled buffers, compositor load and decoding may behave differently.
 
 ## MANUAL VALIDATION REMAINING
 

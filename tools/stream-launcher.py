@@ -3,8 +3,14 @@
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import time
+
+# Versions whose source was checked: a zero maximum frame rate only skips the
+# limiter. Elsewhere it could be used as a divisor and crash the compositor.
+UNLIMITED_KWIN = {"5.27.11"}
 
 
 def encoder_arguments(config):
@@ -24,6 +30,30 @@ def encoder_arguments(config):
     return ['--encoder', backend, '--capture-memory', memory, '--gop', str(gop), '--vbv-ms', str(vbv),
             *(['--intel-render-node', render] if render else []),
             *(['--allow-nvenc-fallback'] if fallback else [])]
+
+
+def kwin_version():
+    """Ask the running compositor; the installed package may be newer."""
+    try:
+        result = subprocess.run(["busctl", "--user", "--json=short", "call", "org.kde.KWin", "/KWin", "org.kde.KWin",
+                                 "supportInformation"], capture_output=True, text=True, timeout=5)
+        found = re.search(r"^KWin version: *(\S+)", json.loads(result.stdout)["data"][0], re.MULTILINE)
+        return found.group(1) if found else None
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def frame_limit_arguments(config):
+    limit = config.get('kwin_frame_limit', True)
+    if type(limit) is not bool:
+        raise ValueError('Invalid kwin_frame_limit')
+    if limit:
+        return []
+    version = kwin_version()
+    if version not in UNLIMITED_KWIN:
+        print(f"[stream] Keeping the KWin frame limiter: version {version} has not been checked", file=sys.stderr)
+        return []
+    return ['--no-kwin-frame-limit']
 
 
 def display_ready(path):
@@ -46,7 +76,7 @@ def main():
         laptop_off = config.get("laptop_off_when_connected", True)
         if type(laptop_off) is not bool:
             raise ValueError("Invalid laptop_off_when_connected")
-        encoder_args = encoder_arguments(config)
+        encoder_args = encoder_arguments(config) + frame_limit_arguments(config)
         if type(bitrate) is not int or not 1 <= bitrate <= 150 or type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("Invalid bitrate_mbps or port")
     except (OSError, ValueError, KeyError, TypeError) as exc:

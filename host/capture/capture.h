@@ -56,7 +56,8 @@ private:
 
 class CaptureSession {
 public:
-    explicit CaptureSession(const Monitor &monitor, std::shared_ptr<DmaBufConverter> converter = {}, bool requireDma = false);
+    explicit CaptureSession(const Monitor &monitor, std::shared_ptr<DmaBufConverter> converter = {}, bool requireDma = false,
+                            bool frameLimit = true);
     ~CaptureSession();
     CaptureSession(const CaptureSession &) = delete;
     Sample next(int timeoutMs = 250);

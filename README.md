@@ -84,6 +84,7 @@ Edit `~/.config/quest-displays/config.json` while retaining other existing keys:
 - `intel-qsv`: recognized but not implemented; fails with instructions to use VAAPI. There is no silent substitution.
 - `capture_memory`: `auto` prefers Intel DMA-BUF and allows CPU negotiation/retry; `cpu` forces system memory; `dmabuf` requires DMA-BUF and fails if unavailable.
 - Empty `intel_render_node` discovers an Intel PCI/render node. An explicit path must resolve to an Intel device. Device numbers are never assumed.
+- `kwin_frame_limit` (default `true`): `false` asks KWin to skip its screencast frame limiter. The launcher honours it only on KWin 5.27.11, the version whose source was checked.
 - `port` is the host side only. The Quest client always connects to device port 27183, and the watcher maps that to the configured port. It picks up a changed port within 15 seconds.
 - GOP and VBV values are bounded; both encoders use H.264, no B-frames and bounded VBR. VAAPI has one-frame async depth; NVENC retains p1/ULL/no lookahead.
 
@@ -115,7 +116,7 @@ KWin adds the `Virtual-` prefix. Both outputs must stay enabled at their fixed m
 
 ## Capture, encoding and transport
 
-**DMA-BUF capture is needed to approach 60 FPS.** KWin 5.27 waits a full 16.7 ms after it finishes sending one frame before it starts the next, so any time spent copying a frame to system memory lowers the frame rate. CPU capture, which NVENC always uses, tops out near 38 FPS on the development laptop. See [frame rate limit](docs/intel-host.md#frame-rate-limit).
+**KWin 5.27's frame limiter holds a stream to about 41 FPS on the development laptop**, with either CPU or DMA-BUF capture. It waits a full 16.7 ms after a frame has been handed over before it starts the next, so the hand-over time is added to every frame. Set `kwin_frame_limit` to `false` to request capture without the limiter. See [frame rate limit](docs/intel-host.md#frame-rate-limit) for the risk before doing so.
 
 CPU path: PipeWire BGRx/BGRA → one owned CPU frame copy → Intel upload/VPP or NVENC upload. The encoder no longer copies into a second application-owned CPU frame. DMA-BUF path: packed RGB buffer → Intel VAAPI import → GPU VPP conversion into owned NV12 → H.264. Actual received memory type, pixel format, planes, stride, fourcc and modifier are logged at startup.
 

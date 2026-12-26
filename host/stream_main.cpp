@@ -52,6 +52,7 @@ int main(int argc, char **argv)
     parser.addOption({"allow-nvenc-fallback", "Permit auto to use NVIDIA if Intel initialization fails"});
     parser.addOption({"intel-render-node", "Optional Intel render device (vendor validated)", "path"});
     parser.addOption({"capture-memory", "auto (prefer Intel DMA-BUF), cpu, dmabuf", "mode", "auto"});
+    parser.addOption({"no-kwin-frame-limit", "Ask KWin 5.27 to skip its screencast frame limiter (see docs/intel-host.md)"});
     parser.addOption({"gop", "GOP in frames (1..600)", "frames", "60"});
     parser.addOption({"vbv-ms", "Rate-control buffer in milliseconds (10..1000)", "ms", "50"});
     parser.process(app);
@@ -86,6 +87,7 @@ int main(int argc, char **argv)
             log(QString("[transport] listening on 127.0.0.1:%1").arg(port));
         }
         const bool record = !parser.isSet("no-record");
+        const bool frameLimit = !parser.isSet("no-kwin-frame-limit");
         std::atomic<bool> failed{false};
         std::vector<std::thread> workers;
         std::atomic<int> activeWorkers{0};
@@ -148,7 +150,8 @@ int main(int argc, char **argv)
                         try {
                             if (!capture) {
                                 attemptStarted = Clock::now(); attemptProduced = false;
-                                capture = std::make_unique<quest::CaptureSession>(m, converter, memory == "dmabuf");
+                                capture = std::make_unique<quest::CaptureSession>(m, converter, memory == "dmabuf",
+                                    frameLimit || dmaFailures > 0); // retries use the ordinary request
                             }
                             sample = capture->next();
                             attemptProduced |= bool(sample);

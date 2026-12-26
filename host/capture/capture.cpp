@@ -276,7 +276,7 @@ struct CaptureSession::Impl {
     }
 };
 
-CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter> converter, bool requireDma) : impl(std::make_unique<Impl>())
+CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter> converter, bool requireDma, bool frameLimit) : impl(std::make_unique<Impl>())
 {
     bool ok = false;
     m.serial.toULongLong(&ok);
@@ -338,34 +338,35 @@ CaptureSession::CaptureSession(const Monitor &m, std::shared_ptr<DmaBufConverter
         uint8_t buffer[4096];
         spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
         spa_rectangle size{Width, Height};
-        spa_fraction variable{0, 1}, minimum{1, 1}, maximum{60, 1};
-        const spa_pod *params[2] = {static_cast<const spa_pod *>(spa_pod_builder_add_object(&b,
-            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
-            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
-            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA),
-            SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
-            SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable),
-            SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&maximum, &minimum, &maximum)))};
-        int count = 1;
-        if (s.converter) {
-            params[1] = params[0];
+        // KWin 5.27 skips its frame limiter when the negotiated maximum has a
+        // zero numerator. 0/0 is the only such value inside the range it offers.
+        spa_fraction variable{0, 1}, minimum{1, 1}, maximum{60, 1}, unlimited{0, 0};
+        auto format = [&](spa_video_format preferred, spa_video_format other, const std::vector<uint64_t> &modifiers) {
             spa_pod_frame object{}, choice{};
             spa_pod_builder_push_object(&b, &object, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
             spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
                 SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-                SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx),
+                SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(3, preferred, preferred, other),
                 SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&size),
-                SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable),
-                SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&maximum, &minimum, &maximum), 0);
-            spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
-            spa_pod_builder_push_choice(&b, &choice, SPA_CHOICE_Enum, 0);
-            spa_pod_builder_long(&b, mods.front());
-            for (auto mod : mods) spa_pod_builder_long(&b, mod);
-            spa_pod_builder_pop(&b, &choice);
-            params[0] = static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &object));
-            count = requireDma ? 1 : 2;
-        }
+                SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&variable), 0);
+            if (frameLimit)
+                spa_pod_builder_add(&b, SPA_FORMAT_VIDEO_maxFramerate,
+                    SPA_POD_CHOICE_RANGE_Fraction(&maximum, &minimum, &maximum), 0);
+            else
+                spa_pod_builder_add(&b, SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_Fraction(&unlimited), 0);
+            if (!modifiers.empty()) {
+                spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+                spa_pod_builder_push_choice(&b, &choice, SPA_CHOICE_Enum, 0);
+                spa_pod_builder_long(&b, modifiers.front());
+                for (auto modifier : modifiers) spa_pod_builder_long(&b, modifier);
+                spa_pod_builder_pop(&b, &choice);
+            }
+            return static_cast<const spa_pod *>(spa_pod_builder_pop(&b, &object));
+        };
+        const spa_pod *params[2];
+        int count = 0;
+        if (s.converter) params[count++] = format(SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx, mods);
+        if (!s.converter || !requireDma) params[count++] = format(SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRA, {});
         result = pw_stream_connect(s.stream, PW_DIRECTION_INPUT, PW_ID_ANY,
             pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS), params, count);
     }
